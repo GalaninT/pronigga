@@ -4,7 +4,19 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
-#include <wiringSerial.h>
+
+// Проверяем наличие wiringSerial.h
+#ifdef __has_include
+# if __has_include(<wiringSerial.h>)
+#  include <wiringSerial.h>
+#  define HAS_WIRINGPI 1
+# else
+#  define HAS_WIRINGPI 0
+# endif
+#else
+# include <wiringSerial.h>
+# define HAS_WIRINGPI 1
+#endif
 
 class RobotServer {
 private:
@@ -38,14 +50,27 @@ public:
             exit(EXIT_FAILURE);
         }
         
-        // Подключение к Arduino
+        // Подключение к Arduino (только если wiringPi установлен)
+#if HAS_WIRINGPI
         arduino_port = serialOpen("/dev/ttyACM0", 9600);
         if (arduino_port < 0) {
             std::cerr << "Unable to open serial connection to Arduino" << std::endl;
-            exit(EXIT_FAILURE);
+            std::cerr << "Trying alternative port /dev/ttyUSB0..." << std::endl;
+            
+            arduino_port = serialOpen("/dev/ttyUSB0", 9600);
+            if (arduino_port < 0) {
+                std::cerr << "Failed to connect to Arduino on both ports" << std::endl;
+                // Не выходим - продолжаем без Arduino для тестирования
+            }
         }
         
-        std::cout << "Connected to Arduino" << std::endl;
+        if (arduino_port >= 0) {
+            std::cout << "Connected to Arduino on port " << arduino_port << std::endl;
+        }
+#else
+        std::cout << "wiringPi not available - running in simulation mode" << std::endl;
+        arduino_port = -1;
+#endif
     }
     
     void start() {
@@ -56,6 +81,7 @@ public:
         }
         
         std::cout << "Server listening on port 8080..." << std::endl;
+        std::cout << "Available commands: FORWARD, BACKWARD, LEFT, RIGHT, STOP" << std::endl;
         
         while (true) {
             // Принятие входящего подключения
@@ -76,9 +102,12 @@ private:
         
         while ((valread = read(client_socket, buffer, 1024)) > 0) {
             std::string command(buffer, valread);
-            std::cout << "Received command: " << command << std::endl;
+            // Убираем лишние символы (переносы строк и т.д.)
+            command.erase(command.find_last_not_of(" \n\r\t") + 1);
             
-            // Обработка команд и отправка на Arduino
+            std::cout << "Received command: '" << command << "'" << std::endl;
+            
+            // Обработка команд
             processCommand(command);
             
             // Ответ клиенту
@@ -92,19 +121,54 @@ private:
     void processCommand(const std::string& command) {
         char arduino_command = 'S'; // По умолчанию - стоп
         
-        if (command == "FORWARD" || command == "F") arduino_command = 'F';
-        else if (command == "BACKWARD" || command == "B") arduino_command = 'B';
-        else if (command == "LEFT" || command == "L") arduino_command = 'L';
-        else if (command == "RIGHT" || command == "R") arduino_command = 'R';
-        else if (command == "STOP" || command == "S") arduino_command = 'S';
+        if (command == "FORWARD" || command == "F") {
+            arduino_command = 'F';
+            std::cout << "Moving FORWARD" << std::endl;
+        }
+        else if (command == "BACKWARD" || command == "B") {
+            arduino_command = 'B';
+            std::cout << "Moving BACKWARD" << std::endl;
+        }
+        else if (command == "LEFT" || command == "L") {
+            arduino_command = 'L';
+            std::cout << "Turning LEFT" << std::endl;
+        }
+        else if (command == "RIGHT" || command == "R") {
+            arduino_command = 'R';
+            std::cout << "Turning RIGHT" << std::endl;
+        }
+        else if (command == "STOP" || command == "S") {
+            arduino_command = 'S';
+            std::cout << "STOPPING" << std::endl;
+        }
+        else {
+            std::cout << "Unknown command: " << command << std::endl;
+            return;
+        }
         
-        // Отправка команды на Arduino
-        serialPutchar(arduino_port, arduino_command);
-        std::cout << "Sent to Arduino: " << arduino_command << std::endl;
+        // Отправка команды на Arduino (только если подключение установлено)
+#if HAS_WIRINGPI
+        if (arduino_port >= 0) {
+            serialPutchar(arduino_port, arduino_command);
+            std::cout << "Sent to Arduino: " << arduino_command << std::endl;
+        } else {
+            std::cout << "Simulation mode - Arduino not connected" << std::endl;
+        }
+#else
+        std::cout << "Simulation mode - wiringPi not available" << std::endl;
+#endif
     }
 };
 
 int main() {
+    std::cout << "Starting Omega Bot Server..." << std::endl;
+    
+#if !HAS_WIRINGPI
+    std::cout << "WARNING: wiringPi not installed. Running in simulation mode." << std::endl;
+    std::cout << "To enable Arduino communication, install wiringPi:" << std::endl;
+    std::cout << "sudo apt install wiringpi" << std::endl;
+#endif
+
     RobotServer server(8080);
     server.start();
     return 0;
