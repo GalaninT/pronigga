@@ -4,19 +4,85 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <vector>
 
-// Проверяем наличие wiringSerial.h
-#ifdef __has_include
-# if __has_include(<wiringSerial.h>)
-#  include <wiringSerial.h>
-#  define HAS_WIRINGPI 1
-# else
-#  define HAS_WIRINGPI 0
-# endif
-#else
-# include <wiringSerial.h>
-# define HAS_WIRINGPI 1
-#endif
+class SerialPort {
+private:
+    int fd;
+    
+public:
+    SerialPort() : fd(-1) {}
+    
+    bool open(const std::string& port, int baudrate = B9600) {
+        std::cout << "Trying to open serial port: " << port << std::endl;
+        
+        fd = ::open(port.c_str(), O_RDWR | O_NOCTTY | O_SYNC);
+        if (fd < 0) {
+            std::cerr << "Error opening port " << port << ": " << strerror(errno) << std::endl;
+            return false;
+        }
+        
+        struct termios tty;
+        memset(&tty, 0, sizeof tty);
+        
+        if (tcgetattr(fd, &tty) != 0) {
+            std::cerr << "Error getting termios attributes: " << strerror(errno) << std::endl;
+            close();
+            return false;
+        }
+        
+        // Установка скорости
+        cfsetospeed(&tty, baudrate);
+        cfsetispeed(&tty, baudrate);
+        
+        // Настройка порта для UART
+        tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8;     // 8-битные символы
+        tty.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        tty.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        tty.c_oflag &= ~OPOST;
+        
+        tty.c_cc[VMIN]  = 0;    // неблокирующее чтение
+        tty.c_cc[VTIME] = 5;    // 0.5 секунды таймаут
+        
+        tty.c_cflag |= (CLOCAL | CREAD);  // включаем чтение
+        tty.c_cflag &= ~PARENB;           // нет паритета
+        tty.c_cflag &= ~CSTOPB;           // 1 стоп-бит
+        tty.c_cflag &= ~CRTSCTS;          // отключаем hardware flow control
+        
+        if (tcsetattr(fd, TCSANOW, &tty) != 0) {
+            std::cerr << "Error setting termios attributes: " << strerror(errno) << std::endl;
+            close();
+            return false;
+        }
+        
+        // Очистка буфера
+        tcflush(fd, TCIOFLUSH);
+        usleep(1000000); // 1 секунда для инициализации
+        
+        std::cout << "Successfully opened serial port: " << port << std::endl;
+        return true;
+    }
+    
+    void write(char c) {
+        if (fd >= 0) {
+            ::write(fd, &c, 1);
+            tcdrain(fd); // Ждем завершения передачи
+        }
+    }
+    
+    void close() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    
+    bool isOpen() const {
+        return fd >= 0;
+    }
+};
 
 class RobotServer {
 private:
@@ -24,10 +90,13 @@ private:
     struct sockaddr_in address;
     int opt = 1;
     int addrlen = sizeof(address);
-    int arduino_port;
+    SerialPort arduino;
     
 public:
     RobotServer(int port) {
+        // Подключение к Arduino через UART (GPIO)
+        connectToArduino();
+        
         // Создание TCP сокета
         if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
             perror("socket failed");
@@ -49,28 +118,32 @@ public:
             perror("bind failed");
             exit(EXIT_FAILURE);
         }
+    }
+    
+    void connectToArduino() {
+        std::cout << "Connecting to Arduino via OmegaBot board..." << std::endl;
         
-        // Подключение к Arduino (только если wiringPi установлен)
-#if HAS_WIRINGPI
-        arduino_port = serialOpen("/dev/ttyACM0", 9600);
-        if (arduino_port < 0) {
-            std::cerr << "Unable to open serial connection to Arduino" << std::endl;
-            std::cerr << "Trying alternative port /dev/ttyUSB0..." << std::endl;
-            
-            arduino_port = serialOpen("/dev/ttyUSB0", 9600);
-            if (arduino_port < 0) {
-                std::cerr << "Failed to connect to Arduino on both ports" << std::endl;
-                // Не выходим - продолжаем без Arduino для тестирования
+        // Для OmegaBot обычно используется /dev/serial0 или /dev/ttyAMA0
+        std::vector<std::string> uart_ports = {
+            "/dev/serial0",  // Стандартный UART на Raspberry Pi
+            "/dev/ttyAMA0",  // Альтернативное имя UART
+            "/dev/ttyS0"     // Дополнительный вариант
+        };
+        
+        for (const auto& port : uart_ports) {
+            std::cout << "Trying UART port: " << port << std::endl;
+            if (arduino.open(port)) {
+                std::cout << "SUCCESS: Connected to Arduino via " << port << std::endl;
+                
+                // Тестовая команда
+                arduino.write('S');
+                std::cout << "Sent initialization command to Arduino" << std::endl;
+                return;
             }
         }
         
-        if (arduino_port >= 0) {
-            std::cout << "Connected to Arduino on port " << arduino_port << std::endl;
-        }
-#else
-        std::cout << "wiringPi not available - running in simulation mode" << std::endl;
-        arduino_port = -1;
-#endif
+        std::cout << "WARNING: Could not connect to Arduino via UART" << std::endl;
+        std::cout << "Running in simulation mode" << std::endl;
     }
     
     void start() {
@@ -80,11 +153,13 @@ public:
             exit(EXIT_FAILURE);
         }
         
-        std::cout << "Server listening on port 8080..." << std::endl;
+        std::cout << "=== Omega Bot Server Started ===" << std::endl;
+        std::cout << "Listening on port: 8080" << std::endl;
+        std::cout << "Arduino status: " << (arduino.isOpen() ? "CONNECTED via UART" : "DISCONNECTED") << std::endl;
         std::cout << "Available commands: FORWARD, BACKWARD, LEFT, RIGHT, STOP" << std::endl;
+        std::cout << "=================================" << std::endl;
         
         while (true) {
-            // Принятие входящего подключения
             if ((new_socket = accept(server_fd, (struct sockaddr *)&address, (socklen_t*)&addrlen)) < 0) {
                 perror("accept");
                 exit(EXIT_FAILURE);
@@ -100,18 +175,19 @@ private:
         char buffer[1024] = {0};
         int valread;
         
+        std::string welcome = "Omega Bot Controller - Arduino: " + 
+                             std::string(arduino.isOpen() ? "CONNECTED" : "SIMULATION") + "\n";
+        send(client_socket, welcome.c_str(), welcome.length(), 0);
+        
         while ((valread = read(client_socket, buffer, 1024)) > 0) {
             std::string command(buffer, valread);
-            // Убираем лишние символы (переносы строк и т.д.)
             command.erase(command.find_last_not_of(" \n\r\t") + 1);
             
-            std::cout << "Received command: '" << command << "'" << std::endl;
-            
-            // Обработка команд
+            std::cout << "Command received: '" << command << "'" << std::endl;
             processCommand(command);
             
-            // Ответ клиенту
-            std::string response = "Command executed: " + command + "\n";
+            std::string response = "OK: " + command + " [Arduino: " + 
+                                 (arduino.isOpen() ? "CONNECTED" : "SIM") + "]\n";
             send(client_socket, response.c_str(), response.length(), 0);
             
             memset(buffer, 0, sizeof(buffer));
@@ -119,56 +195,44 @@ private:
     }
     
     void processCommand(const std::string& command) {
-        char arduino_command = 'S'; // По умолчанию - стоп
+        char arduino_command = 'S';
         
         if (command == "FORWARD" || command == "F") {
             arduino_command = 'F';
-            std::cout << "Moving FORWARD" << std::endl;
+            std::cout << ">>> MOVING FORWARD" << std::endl;
         }
         else if (command == "BACKWARD" || command == "B") {
             arduino_command = 'B';
-            std::cout << "Moving BACKWARD" << std::endl;
+            std::cout << ">>> MOVING BACKWARD" << std::endl;
         }
         else if (command == "LEFT" || command == "L") {
             arduino_command = 'L';
-            std::cout << "Turning LEFT" << std::endl;
+            std::cout << ">>> TURNING LEFT" << std::endl;
         }
         else if (command == "RIGHT" || command == "R") {
             arduino_command = 'R';
-            std::cout << "Turning RIGHT" << std::endl;
+            std::cout << ">>> TURNING RIGHT" << std::endl;
         }
         else if (command == "STOP" || command == "S") {
             arduino_command = 'S';
-            std::cout << "STOPPING" << std::endl;
+            std::cout << ">>> STOPPING" << std::endl;
         }
         else {
             std::cout << "Unknown command: " << command << std::endl;
             return;
         }
         
-        // Отправка команды на Arduino (только если подключение установлено)
-#if HAS_WIRINGPI
-        if (arduino_port >= 0) {
-            serialPutchar(arduino_port, arduino_command);
-            std::cout << "Sent to Arduino: " << arduino_command << std::endl;
-        } else {
-            std::cout << "Simulation mode - Arduino not connected" << std::endl;
+        if (arduino.isOpen()) {
+            arduino.write(arduino_command);
+            std::cout << "Sent to Arduino: '" << arduino_command << "'" << std::endl;
         }
-#else
-        std::cout << "Simulation mode - wiringPi not available" << std::endl;
-#endif
     }
 };
 
 int main() {
-    std::cout << "Starting Omega Bot Server..." << std::endl;
+    std::cout << "Initializing Omega Bot Server..." << std::endl;
+    std::cout << "Using UART connection via OmegaBot board" << std::endl;
     
-#if !HAS_WIRINGPI
-    std::cout << "WARNING: wiringPi not installed. Running in simulation mode." << std::endl;
-    std::cout << "To enable Arduino communication, install wiringPi:" << std::endl;
-    std::cout << "sudo apt install wiringpi" << std::endl;
-#endif
-
     RobotServer server(8080);
     server.start();
     return 0;
